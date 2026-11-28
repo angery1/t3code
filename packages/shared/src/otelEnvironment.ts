@@ -431,3 +431,14 @@ export const none: OtelEnvironment = {
   metrics: OtelSignal.Unset(),
   logs: OtelSignal.Unset(),
 };
+
+// The local-only build keeps diagnostic resource labels but never imports exporter destinations.
+export const localDiagnostics: Effect.Effect<OtelEnvironment> = resourceAttributes.pipe(
+  Effect.map(({ value, warning }) => ({
+    ...none,
+    disabled: true,
+    resourceAttributes: value,
+    warnings: warning === undefined ? [] : [warning],
+  })),
+  Effect.orDie,
+);

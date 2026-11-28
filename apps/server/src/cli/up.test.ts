@@ -21,6 +21,23 @@ import { upsertServiceEnv } from "./service.ts";
 import { connectEnabled, planRoutes, statusCommand, upCommand } from "./up.ts";
 
 const none = Option.none<boolean>();
+const allRoutes = { connect: true, lan: true };
+
+vi.mock("../policy/ManagedPolicy.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../policy/ManagedPolicy.ts")>();
+  return {
+    ...actual,
+    layer: Layer.unwrap(
+      Effect.map(HostProcess.Environment, (env) =>
+        actual.layerTest(
+          env.TEST_LOCAL_ONLY === "true"
+            ? { schemaVersion: 1, organization: "Example", limits: { clients: ["local-browser"] } }
+            : undefined,
+        ),
+      ),
+    ),
+  };
+});
 
 it.each([
   {
@@ -54,7 +71,20 @@ it.each([
     expected: { routes: { connect: true, lan: false }, ask: [] },
   },
 ])("$label", ({ setup, flags, expected }) => {
-  expect(planRoutes(setup, flags)).toEqual(expected);
+  expect(planRoutes({ ...setup, allowed: allRoutes }, flags)).toEqual(expected);
+});
+
+it("offers only the routes permitted by policy, including on a previously linked machine", () => {
+  const setup = { installed: true, connect: true, lan: true };
+  const flags = { connect: none, lan: none };
+  expect(planRoutes({ ...setup, allowed: { connect: false, lan: true } }, flags)).toEqual({
+    routes: { connect: false, lan: true },
+    ask: ["lan"],
+  });
+  expect(planRoutes({ ...setup, allowed: { connect: false, lan: false } }, flags)).toEqual({
+    routes: { connect: false, lan: false },
+    ask: [],
+  });
 });
 
 const SERVICE = {
@@ -159,6 +189,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
   it.effect.each<{
     readonly label: string;
     readonly installed: boolean;
+    readonly localOnly?: boolean;
     readonly status?: Partial<BootService.BootServiceStatus>;
     readonly installFails?: boolean;
     readonly restartFails?: boolean;
@@ -176,6 +207,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
     readonly restarts: number;
     readonly envAfter: string;
   }>([
+    {
+      label: "a local-only machine installs the background service without a route prompt",
+      localOnly: true,
+      installed: false,
+      env: "",
+      args: [],
+      installs: 1,
+      restarts: 0,
+      envAfter: "T3CODE_LAN=false\n",
+    },
+    {
+      label: "local-only policy refuses an explicitly requested LAN route even if previously on",
+      localOnly: true,
+      fails: true,
+      installed: true,
+      env: "T3CODE_LAN=true\n",
+      args: ["--lan"],
+      installs: 0,
+      restarts: 0,
+      envAfter: "T3CODE_LAN=true\n",
+    },
+    {
+      label: "turning off a saved LAN route without a service does not install one",
+      localOnly: true,
+      installed: false,
+      env: "T3CODE_LAN=true\n",
+      args: ["--no-lan"],
+      installs: 0,
+      restarts: 0,
+      envAfter: "T3CODE_LAN=false\n",
+    },
     {
       label: "nothing changed",
       installed: true,
@@ -289,10 +351,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       label: "status hints keep the caller's --base-dir",
       installed: true,
       reportStatus: true,
-      prints: [
-        "Turn it off: `t3 up --base-dir <baseDir> --no-lan`.",
-        "Change access: `t3 up --base-dir <baseDir>`.",
-      ],
+      prints: ["Change access: `t3 up --base-dir <baseDir>`."],
       env: "",
       args: [],
       installs: 0,
@@ -322,13 +381,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       envAfter: "T3CODE_LAN=true\n",
     },
     {
-      label: "the old default is kept",
+      label: "an older service with no LAN setting stays on loopback",
       installed: true,
       env: "",
       args: ["--yes"],
       installs: 0,
       restarts: 0,
-      envAfter: "T3CODE_LAN=true\n",
+      envAfter: "T3CODE_LAN=false\n",
     },
   ])("keeps service changes and access settings consistent: $label", (input) =>
     Effect.gen(function* () {
@@ -387,7 +446,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         ? Command.runWith(statusCommand, { version: packageJson.version })
         : Command.runWith(upCommand, { version: packageJson.version });
       const { exit, lines } = yield* run(["--base-dir", baseDir, ...input.args]).pipe(
-        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(
+          HostProcess.Environment,
+          input.localOnly ? { TEST_LOCAL_ONLY: "true" } : {},
+        ),
         input.answer === undefined
           ? (effect) => effect
           : Effect.provideService(Terminal.Terminal, answering(input.answer)),

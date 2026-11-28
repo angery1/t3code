@@ -67,6 +67,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           "Example Corp's policy does not allow remote clients, so this server cannot create pairing links.",
         );
         assert.isAbove(startup.credential.length, 0);
+        const localPair = environmentAuth.createPairingLink({
+          purpose: "local-browser",
+          scopes: ["orchestration:read"],
+        });
+        const local = yield* localPair;
+        const access = yield* environmentAuth.exchangeBootstrapCredentialForAccessToken(
+          local.credential,
+          undefined,
+          { deviceType: "desktop", ipAddress: "127.0.0.1" },
+        );
+        assert.equal(access.scope, "orchestration:read");
+        const remote = { deviceType: "desktop" as const, ipAddress: "192.168.1.40" };
+        const browserError = yield* environmentAuth
+          .createBrowserSession((yield* localPair).credential, remote)
+          .pipe(Effect.flip);
+        const tokenError = yield* environmentAuth
+          .exchangeBootstrapCredentialForAccessToken((yield* localPair).credential, undefined, remote)
+          .pipe(Effect.flip);
+        assert.equal(browserError._tag, "ServerAuthInvalidCredentialError");
+        assert.equal(tokenError._tag, "ServerAuthInvalidCredentialError");
       }).pipe(Effect.provide(layerEnvironmentAuth(undefined, desktopAndLocalOnly))),
     );
 

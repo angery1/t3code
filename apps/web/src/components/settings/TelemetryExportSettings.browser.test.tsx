@@ -68,6 +68,18 @@ function setup() {
 }
 
 describe("TelemetryExportSettings", () => {
+  it("displays the disabled state without probing a saved endpoint", async () => {
+    setup();
+    state.serverConfig = { environment: { capabilities: { otlpEndpointCheck: false } } };
+    state.observability = {
+      ...DEFAULT_SERVER_SETTINGS.observability,
+      otlpTracesUrl: "https://collector.example.com/v1/traces",
+    };
+    await using screen = await render(<TelemetryExportSettings />);
+    await expect.element(screen.getByText("Running: Disabled")).toBeVisible();
+    expect(checkOtlpEndpoint).not.toHaveBeenCalled();
+  });
+
   it("does not resend a field the user restored after another client changed it", async () => {
     setup();
     state.observability = {

@@ -14,7 +14,6 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { CliError } from "effect/cli";
-import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
@@ -385,6 +384,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     hostExecPath = "/usr/bin/t3",
     underSudo = false,
     serviceInstallBinDir: string | null | undefined = installBinDir,
+    runningRuntime: "pinned" | "other" | "source" = "pinned",
   ) =>
     Effect.gen(function* () {
       const paths = pinnedRuntimePaths(path, serviceBaseDir, cliVersion, platform);
@@ -403,10 +403,12 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         Layer.mergeAll(
           Layer.succeed(HostProcess.Platform, platform),
           Layer.succeed(HostProcess.UserId, underSudo ? 0 : 501),
-          Layer.succeed(HostProcess.ExecutablePath, hostExecPath),
+          Layer.succeed(HostProcess.IsExecutable, runningRuntime !== "source"),
           Layer.succeed(
-            HttpClient.HttpClient,
-            HttpClient.make(() => Effect.die("no release download expected")),
+            HostProcess.ExecutablePath,
+            runningRuntime === "pinned"
+              ? pinnedRuntimePaths(path, serviceBaseDir, cliVersion, platform).entryPath
+              : hostExecPath,
           ),
           ConfigProvider.layer(
             ConfigProvider.fromEnv({
@@ -456,6 +458,36 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("boot service install", (it) => {
+  it.effect.each(["source", "other"] as const)(
+    "refuses an existing same-version runtime when invoked from %s",
+    (runningRuntime) =>
+      Effect.gen(function* () {
+        const { service, makeService, commands } = yield* makeHarness();
+        yield* service.install();
+        const untrusted = yield* makeService(
+          undefined,
+          "1.2.3",
+          undefined,
+          false,
+          undefined,
+          false,
+          undefined,
+          runningRuntime,
+        );
+        commands.length = 0;
+        expect((yield* untrusted.status).current).toBe(false);
+        expect((yield* untrusted.install().pipe(Effect.flip))._tag).toBe(
+          "BootServiceLocalRuntimeRequiredError",
+        );
+        expect((yield* untrusted.restart.pipe(Effect.flip))._tag).toBe(
+          "BootServiceLocalRuntimeRequiredError",
+        );
+        expect(
+          commands.some((command) => command.includes("stop ") || command.includes("restart")),
+        ).toBe(false);
+      }),
+  );
+
   it.effect(
     "marks immediate and deferred service restarts without blocking on a marker error",
     () =>
@@ -942,15 +974,8 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           ),
         ).toEqual(
           platform === "linux"
-            ? [
-                "systemctl --user stop t3code.service",
-                "systemctl --user reset-failed t3code.service",
-                "systemctl --user restart t3code.service",
-              ]
-            : [
-                "launchctl bootout --wait gui/501/com.t3tools.t3code.service",
-                `launchctl bootstrap gui/501 ${plan.unitPath}`,
-              ],
+            ? ["systemctl --user stop t3code.service"]
+            : ["launchctl bootout --wait gui/501/com.t3tools.t3code.service"],
         );
       }),
   );
@@ -1507,7 +1532,7 @@ process.disconnect();
     }),
   );
 
-  it.effect("restarts without overwriting a pending remote update", () =>
+  it.effect("refuses a pending remote update before touching the service", () =>
     Effect.gen(function* () {
       const { service, fs, statePath, commands } = yield* makeHarness();
       yield* service.install();
@@ -1533,11 +1558,7 @@ process.disconnect();
           commands.filter(
             (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
           ),
-        ).toEqual([
-          "systemctl --user stop t3code.service",
-          "systemctl --user reset-failed t3code.service",
-          "systemctl --user restart t3code.service",
-        ]);
+        ).toEqual([]);
       }
     }),
   );

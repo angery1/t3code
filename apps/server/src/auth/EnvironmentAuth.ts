@@ -59,6 +59,7 @@ import {
 import { requestUrl } from "../requestUrl.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
+const LOCAL_BROWSER_PAIR_SUBJECT = "local-browser-pair";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
 /** Sessions and pairing links T3 Connect minted for a device signed in to the linked account. */
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";
@@ -547,7 +548,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly subject?: string;
       readonly proofKeyThumbprint?: string;
-      readonly purpose?: "startup";
+      readonly purpose?: "startup" | "local-browser";
       readonly mcpApproval?: AuthMcpClientAccess;
       readonly requiresConnectApproval?: boolean;
     }) => Effect.Effect<
@@ -829,6 +830,11 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
+  const checkLocalBrowserGrant = (subject: string, client: AuthClientMetadata) =>
+    subject === LOCAL_BROWSER_PAIR_SUBJECT &&
+    (!client.ipAddress || !isLocalLoopbackHost(client.ipAddress))
+      ? Effect.fail(new ServerAuthInvalidCredentialError({ diagnostic: "local_browser_required" }))
+      : Effect.void;
 
   const authenticateToken = (
     token: string,
@@ -1015,6 +1021,7 @@ export const make = Effect.gen(function* () {
     const grant = yield* bootstrapCredentials
       .consume(credential)
       .pipe(Effect.mapError(toBootstrapExchangeError));
+    yield* checkLocalBrowserGrant(grant.subject, requestMetadata);
     const session = yield* issueUnlessOthersRevokedSince(
       revocationsAtStart,
       sessions
@@ -1148,6 +1155,7 @@ export const make = Effect.gen(function* () {
           requestMetadata,
           ...(requestedScopes !== undefined ? { requestedScopes } : {}),
         }).pipe(
+          Effect.tap((grant) => checkLocalBrowserGrant(grant.subject, requestMetadata)),
           // Every T3 Connect key that gets in is remembered, so turning approval on later
           // keeps the devices already in use and lists them for review.
           Effect.tap((grant) =>
@@ -1227,7 +1235,7 @@ export const make = Effect.gen(function* () {
         ...(input?.ttl ? { ttl: input.ttl } : {}),
         ...(input?.label ? { label: input.label } : {}),
         ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
-        ...(input?.purpose ? { purpose: input.purpose } : {}),
+        ...(input?.purpose === "startup" ? { purpose: input.purpose } : {}),
         ...(input?.mcpApproval ? { mcpApproval: input.mcpApproval } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
       });
@@ -1247,7 +1255,18 @@ export const make = Effect.gen(function* () {
   const createPairingLink: EnvironmentAuth["Service"]["createPairingLink"] = Effect.fn(
     "EnvironmentAuth.createPairingLink",
   )(function* (input) {
-    // The startup link is for a browser on this machine; every other link lets a device pair.
+    if (input?.purpose === "local-browser") {
+      if (
+        EnvironmentAuthPolicy.resolveServerAuthPolicy(config) !== "loopback-browser" ||
+        !ManagedLimits.allowsAuthPolicy(managedPolicy, "loopback-browser")
+      ) {
+        return yield* new ManagedLimits.ManagedPolicyRefusedError({
+          organization: managedPolicy.document?.organization ?? "Local-only build",
+          action: "local browser pairing for this environment",
+        });
+      }
+      return yield* issuePairingLink({ ...input, subject: LOCAL_BROWSER_PAIR_SUBJECT });
+    }
     if (input?.purpose !== "startup" && !ManagedLimits.allowsRemoteClients(managedPolicy)) {
       return yield* ManagedLimits.refuseRemoteClients(
         managedPolicy,
@@ -1832,6 +1851,9 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 ) {
   const remoteAllowed = ManagedLimits.allowsRemoteClients(policy);
   const disallowed = new Set<string>();
+  if (!ManagedLimits.allowsAuthPolicy(policy, "loopback-browser")) {
+    disallowed.add(LOCAL_BROWSER_PAIR_SUBJECT);
+  }
   if (!remoteAllowed) disallowed.add(LINK_PAIRED_SUBJECTS.link);
   if (!ManagedLimits.allowsConnect(policy)) disallowed.add(LINK_PAIRED_SUBJECTS.connect);
   if (disallowed.size === 0) return;

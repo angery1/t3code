@@ -71,6 +71,17 @@ const check = (input: Parameters<OtlpEndpointCheck.OtlpEndpointCheck["Service"][
   });
 
 describe("OtlpEndpointCheck", () => {
+  it.effect("rejects endpoint checks before sending when the build disables OTLP", () => {
+    const { requests, layer } = checkWith(200, {
+      otelEnvironment: { ...OtelEnvironment.none, disabled: true },
+    });
+    return Effect.gen(function* () {
+      const result = yield* check({ signal: "logs", url: "https://collector.example.com/logs" });
+      assert.deepStrictEqual(result, { _tag: "Rejected", status: 403 });
+      assert.isEmpty(requests);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("keeps T3 credentials paired with each running signal endpoint", () => {
     const signalExport = { ...DEFAULT_SIGNAL_EXPORT, headers: { "x-api-key": "secret" } };
     const { requests, layer } = checkWith(200, {

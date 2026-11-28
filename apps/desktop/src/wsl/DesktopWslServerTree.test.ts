@@ -117,6 +117,12 @@ describe("DesktopWslServerTree", () => {
           "{}",
         );
 
+        const upstream = path.join(tempDir, "userdata", "wsl-server-tree", "1.2.3");
+        yield* fileSystem.makeDirectory(upstream, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(upstream, "t3code-wsl-server-tree.json"),
+          '{"version":"1.2.3"}',
+        );
         const result = yield* ensureWith({
           baseDir: tempDir,
           resourcesPath: path.join(tempDir, "resources"),
@@ -124,7 +130,7 @@ describe("DesktopWslServerTree", () => {
 
         assert.isTrue(result.ok);
         const root = result.ok ? result.root : "";
-        assert.include(root, path.join("wsl-server-tree", "1.2.3"));
+        assert.include(root, path.join("wsl-server-tree-local-only", "1.2.3"));
         const entry = yield* fileSystem.readFileString(path.join(root, "apps/server/dist/bin.mjs"));
         assert.equal(entry, "server-entry");
         const dep = yield* fileSystem.exists(path.join(root, "node_modules/effect/package.json"));
@@ -218,7 +224,7 @@ describe("DesktopWslServerTree", () => {
         });
         yield* fileSystem.writeFileString(path.join(serverRoot, "apps/server/dist/bin.mjs"), "x");
 
-        const treeRoot = path.join(tempDir, "userdata", "wsl-server-tree");
+        const treeRoot = path.join(tempDir, "userdata", "wsl-server-tree-local-only");
         yield* fileSystem.makeDirectory(path.join(treeRoot, "1.0.0"), { recursive: true });
         yield* fileSystem.makeDirectory(path.join(treeRoot, "1.2.3.partial"), { recursive: true });
 
@@ -344,7 +350,7 @@ describe("DesktopWslServerTree", () => {
           assert.include(result.reason, "could not be extracted");
           assert.isFalse(result.fatal);
         }
-        const treeRoot = path.join(tempDir, "userdata", "wsl-server-tree");
+        const treeRoot = path.join(tempDir, "userdata", "wsl-server-tree-local-only");
         const leftovers = yield* fileSystem
           .readDirectory(treeRoot)
           .pipe(Effect.orElseSucceed(() => []));

@@ -4,6 +4,7 @@ import {
   AuthSessionId,
   AuthStandardClientScopes,
 } from "@t3tools/contracts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -85,13 +86,16 @@ const baseUrlFlag = Flag.String("base-url").pipe(
   Flag.withSchema(
     Schema.URLFromString.pipe(
       Schema.check(
-        Schema.makeFilter((url) => url.protocol === "http:" || url.protocol === "https:", {
-          expected: "an http:// or https:// URL",
-        }),
+        Schema.makeFilter(
+          (url) =>
+            (url.protocol === "http:" || url.protocol === "https:") &&
+            isLocalLoopbackHost(url.hostname),
+          { expected: "an HTTP or HTTPS URL on loopback" },
+        ),
       ),
     ),
   ),
-  Flag.withDescription("Optional public base URL used to print a ready `/pair#token=...` link."),
+  Flag.withDescription("Optional loopback base URL used to print a ready `/pair#token=...` link."),
   Flag.optional,
 );
 
@@ -116,7 +120,7 @@ const pairingCreateCommand = Command.make("create", {
         Effect.gen(function* () {
           const issued = yield* environmentAuth.createPairingLink({
             scopes: flags.scopes,
-            subject: "one-time-token",
+            purpose: "local-browser",
             ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
             ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
           });

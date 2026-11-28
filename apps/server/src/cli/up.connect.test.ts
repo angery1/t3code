@@ -18,6 +18,10 @@ import { upCommand } from "./up.ts";
 // T3 Connect's flows run only in builds with its public config, and they call
 // the relay; this file swaps in the link and unlink steps.
 const events = vi.hoisted((): Array<string> => []);
+vi.mock("../policy/ManagedPolicy.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../policy/ManagedPolicy.ts")>();
+  return { ...actual, layer: actual.layerTest() };
+});
 // The CLI link marker, kept in memory instead of the secret store.
 const link = vi.hoisted(() => ({
   desired: false,

@@ -10,6 +10,7 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "./HostProcess.ts";
 
 import {
+  applyLocalOnlyPolicy,
   MACOS_MANAGED_PREFERENCES_PATH,
   managedPolicyPath,
   readManagedPolicy,
@@ -112,6 +113,46 @@ const read = (
   );
 
 describe("readManagedPolicy", () => {
+  it.effect("enforces the local build limits with or without a machine policy", () =>
+    Effect.gen(function* () {
+      const builtIn = yield* applyLocalOnlyPolicy(undefined);
+      assert.deepEqual(builtIn.document.limits, {
+        clients: ["desktop", "local-browser"],
+        connect: false,
+        telemetry: false,
+        updates: { mode: "off" },
+      });
+      const found = {
+        source: "/test/policy.json",
+        document: {
+          schemaVersion: 1,
+          organization: "Example Corp",
+          limits: {
+            clients: ["remote", "desktop"],
+            connect: true,
+            telemetry: true,
+            updates: { mode: "auto" },
+            webhookTasks: false,
+          },
+        },
+      } as const;
+      const restricted = yield* applyLocalOnlyPolicy(found);
+      assert.equal(restricted.document.organization, found.document.organization);
+      assert.deepEqual(restricted.document.limits, {
+        clients: ["desktop"],
+        connect: false,
+        telemetry: false,
+        webhookTasks: false,
+        updates: { mode: "off" },
+      });
+      const refused = yield* applyLocalOnlyPolicy({
+        ...found,
+        document: { ...found.document, limits: { clients: ["remote"] } },
+      }).pipe(Effect.flip);
+      assert.equal(refused.path, found.source);
+    }),
+  );
+
   it.effect("reads a macOS configuration profile, and refuses one beside a policy file", () =>
     Effect.gen(function* () {
       const plutil = { "/usr/bin/plutil": { stdout: policy, exitCode: 0 } };

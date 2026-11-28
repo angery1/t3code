@@ -12,10 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import { CliError } from "effect/cli";
-import { HttpClient } from "effect/http";
 import * as Schema from "effect/Schema";
-
-import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
@@ -27,12 +24,9 @@ import {
   waitForServiceLauncherExit,
 } from "../serviceLauncher.ts";
 import {
-  ensurePinnedRuntimeInstalled,
   launcherOwnsVersionsDir,
-  pinnedRuntimeCommand,
   pinnedRuntimePaths,
   pinnedRuntimeVersionsDir,
-  PinnedRuntimeInstallError,
 } from "./pinnedRuntime.ts";
 import {
   SERVICE_LAUNCHER_PROTOCOL,
@@ -46,6 +40,7 @@ import {
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
+  serviceUnitProgramOf,
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
@@ -705,13 +700,10 @@ export class BootServicePrerequisiteError extends Schema.TaggedError<BootService
 
 export class BootServiceUpdatePendingError extends Schema.TaggedError<BootServiceUpdatePendingError>()(
   "BootServiceUpdatePendingError",
-  { recoveryCommand: Schema.optional(Schema.String) },
+  {},
 ) {
   override get message(): string {
-    if (this.recoveryCommand !== undefined) {
-      return `A remote server update is still pending, but its service definition is missing. With the service stopped, run this on the server machine: ${this.recoveryCommand}\nWait for the update to finish or roll back, stop the foreground launcher with Ctrl-C, then retry the install.`;
-    }
-    return "A remote server update is still pending. Wait for it to finish, then retry.";
+    return "This T3 home has a pending update from another build. To use the local-only service, use a T3 home without a pending update.";
   }
 }
 
@@ -760,7 +752,21 @@ export class BootServiceBaseDirUnsupportedError extends Schema.TaggedError<BootS
   }
 }
 
+export class BootServiceLocalRuntimeRequiredError extends Schema.TaggedError<BootServiceLocalRuntimeRequiredError>()(
+  "BootServiceLocalRuntimeRequiredError",
+  { entryPath: Schema.String },
+) {
+  override get [CliError.userMessage]() {
+    return this.message;
+  }
+
+  override get message(): string {
+    return `To run the local-only background service, extract the complete CLI archive built from this fork into the directory containing ${this.entryPath}, then run that executable with service install. You can also run the locally built CLI with serve in the foreground.`;
+  }
+}
+
 export type BootServiceError =
+  | BootServiceLocalRuntimeRequiredError
   | BootServiceUnsupportedError
   | BootServiceBaseDirUnsupportedError
   | BootServiceOtherBaseDirError
@@ -822,12 +828,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 }) {
   const hostExecPath = yield* HostProcess.ExecutablePath;
   const platform = yield* HostProcess.Platform;
-  const arch = yield* HostProcess.Architecture;
+  const isStandalone = yield* HostProcess.IsExecutable;
   const uid = yield* HostProcess.UserId;
-  const httpClient = yield* HttpClient.HttpClient;
-  const releaseBaseUrl = Option.getOrUndefined(
-    yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option),
-  );
   const homeDir = yield* Config.String(platform === "win32" ? "USERPROFILE" : "HOME").pipe(
     Config.withDefault(""),
   );
@@ -861,6 +863,19 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         };
   const host = input.host ?? { execPath: hostExecPath };
   const runtimePaths = pinnedRuntimePaths(path, input.baseDir, input.cliVersion, platform);
+  // The upstream CLI has the same version and cache layout; only the running fork binary proves identity.
+  const isRunningRuntime = (entryPath: string) =>
+    isStandalone
+      ? Effect.zipWith(fs.realPath(hostExecPath), fs.realPath(entryPath), (current, candidate) =>
+          path.relative(current, candidate) === "",
+        ).pipe(Effect.orElseSucceed(() => false))
+      : Effect.succeed(false);
+  const isRunningPinnedRuntime = isRunningRuntime(runtimePaths.entryPath);
+  const requireLocalRuntime = Effect.gen(function* () {
+    if (!(yield* isRunningPinnedRuntime)) {
+      return yield* new BootServiceLocalRuntimeRequiredError({ entryPath: runtimePaths.entryPath });
+    }
+  });
   const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
   const xmlSafeInstallerDirectories = installerPath.split(":").filter(
     (directory) =>
@@ -1278,6 +1293,23 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const handOffRestart = (handoff: BootServiceHandoff) =>
     runSteps(handoff.prepare).pipe(Effect.andThen(stopForRestart(handoff.restart, true)));
 
+  const isInstalledLocalRuntime = (unit: string) =>
+    Effect.gen(function* () {
+      const program = serviceUnitProgramOf(unit);
+      if (program === undefined || !(yield* isRunningRuntime(program))) return false;
+      const state = yield* fs.readFileString(statePath).pipe(
+        Effect.map(parseServiceState),
+        Effect.orElseSucceed(() => undefined),
+      );
+      return state?.activeVersion === input.cliVersion && state.update?.status !== "pending";
+    });
+  const requireInstalledLocalRuntime = (unit: string) =>
+    Effect.gen(function* () {
+      yield* requireLocalRuntime;
+      if (!(yield* isInstalledLocalRuntime(unit))) {
+        return yield* new BootServiceLocalRuntimeRequiredError({ entryPath: runtimePaths.entryPath });
+      }
+    });
   const install = Effect.fn("cloud.boot_service.install")(function* (options?: {
     readonly allowDowngrade?: boolean;
     readonly start?: boolean;
@@ -1286,6 +1318,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
       return yield* new BootServiceBaseDirUnsupportedError({ baseDir: input.baseDir });
     }
+    yield* requireLocalRuntime;
     // The unit is per user. Rewriting one that serves another home moves the
     // service onto this home's data, which looks like every thread vanished.
     const refuseOtherBaseDir = Effect.gen(function* () {
@@ -1317,58 +1350,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
     }
 
-    yield* ensurePinnedRuntimeInstalled({
-      baseDir: input.baseDir,
-      version: input.cliVersion,
-      fs,
-      path,
-      runner,
-      httpClient,
-      platform,
-      arch,
-      releaseBaseUrl,
-      validate: (runtime) =>
-        runner
-          .run({
-            command: pinnedRuntimeCommand(runtime).command,
-            args: [...pinnedRuntimeCommand(runtime).args, "--version"],
-            timeout: Duration.seconds(30),
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new PinnedRuntimeInstallError({
-                  step: "verifying the pinned t3 runtime",
-                  cause,
-                }),
-            ),
-            Effect.flatMap((result) => {
-              const reportedVersion = /\bv(\S+)\s*$/.exec(result.stdout)?.[1];
-              return result.code === 0 && reportedVersion === input.cliVersion
-                ? Effect.void
-                : Effect.fail(
-                    new PinnedRuntimeInstallError({
-                      step: "verifying the pinned t3 runtime",
-                      exitCode: Number(result.code),
-                      stdoutLength: result.stdout.length,
-                      stderrLength: result.stderr.length,
-                    }),
-                  );
-            }),
-          ),
-    }).pipe(
-      Effect.mapError((error) =>
-        error._tag === "PinnedRuntimeInstallError"
-          ? new BootServiceCommandError({
-              step: error.step,
-              exitCode: error.exitCode,
-              stdoutLength: error.stdoutLength,
-              stderrLength: error.stderrLength,
-              cause: error,
-            })
-          : new BootServiceInstallError({ cause: error }),
-      ),
+    const pending = yield* fs.readFileString(statePath).pipe(
+      Effect.map(serviceStateHasPendingUpdate),
+      Effect.catchIf((error) => error.reason._tag === "NotFound", () => Effect.succeed(false)),
+      Effect.mapError((cause) => new BootServiceInstallError({ cause })),
     );
+    if (pending) return yield* new BootServiceUpdatePendingError();
+    yield* writeDurably(runtimePaths.sentinelPath, `${input.cliVersion}\n`);
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1421,20 +1409,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           if (Option.isSome(previousStateText)) {
             const installedVersion = serviceStateActiveVersion(previousStateText.value);
             if (serviceStateHasPendingUpdate(previousStateText.value)) {
-              const windows = platform === "win32";
-              const quote = (word: string) => `'${word.replaceAll("'", windows ? "''" : "'\\''")}'`;
-              const launcher = (version: string) =>
-                quote(pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath);
-              return yield* new BootServiceUpdatePendingError(
-                !currentlyInstalled && installedVersion !== undefined
-                  ? {
-                      // PowerShell has no inline variable assignment; the launcher takes a flag.
-                      recoveryCommand: windows
-                        ? `& ${launcher(installedVersion)} __service-launcher --base-dir ${quote(input.baseDir)}`
-                        : `T3CODE_HOME=${quote(input.baseDir)} ${launcher(installedVersion)} __service-launcher`,
-                    }
-                  : {},
-              );
+              return yield* new BootServiceUpdatePendingError();
             }
             // Read the final version after stopping the launcher; a remote update may finish after the status check.
             if (
@@ -1509,7 +1484,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ),
       Effect.tapError(() =>
         installed && start && handoff === undefined
-          ? runSteps(manager.restart).pipe(Effect.ignore)
+          ? readUnit().pipe(
+              Effect.flatMap(isInstalledLocalRuntime),
+              Effect.flatMap((trusted) => (trusted ? runSteps(manager.restart) : Effect.void)),
+              Effect.ignore,
+            )
           : Effect.void,
       ),
     );
@@ -1524,6 +1503,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (installedBaseDir === undefined || !(yield* isThisHome(installedBaseDir))) {
       return "skipped" as const;
     }
+    yield* requireInstalledLocalRuntime(unit.value);
     // Writes no state, and the launcher lets an update transition in flight
     // finish before the queued stop tears it down.
     if (runningInsideService && manager.handoff !== undefined) {
@@ -1577,6 +1557,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 !problems.includes("service-disabled") || !problems.includes("service-stopped"),
             )
           : yield* launchdJobLoaded;
+    if (restore) yield* requireInstalledLocalRuntime(unit.value);
     return yield* Effect.acquireUseRelease(
       // Require every stop before repair when restoring, so the server releases the database.
       // Otherwise stops are best-effort; launchd rejects bootout of an unloaded job.
@@ -1654,6 +1635,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ...(otherBaseDir === undefined ? {} : { otherBaseDir }),
       problems,
       current:
+        (yield* isRunningPinnedRuntime) &&
         problems.length === 0 &&
         !(manager.kind === "systemd" && systemdUnsafeValue(planForUnit(unit))) &&
         normalizeUnit(thisHomeUnit) === normalizeUnit(manager.render(planForUnit(unit))) &&

@@ -40,7 +40,9 @@ import {
 import { resolveHostCliCommand } from "./invocation.ts";
 import {
   DevServerNotProxiableError,
+  discoverPairTarget,
   resolveTailscaleLocalTarget,
+  resolveTailscalePairingBase,
   ServePortOccupiedError,
   TailscaleServeTargetRefusedError,
 } from "./pair.ts";
@@ -80,6 +82,12 @@ describe("pair tailscale local target", () => {
 });
 
 const runCli = (args: ReadonlyArray<string>) => Command.runWith(cli, { version: "0.0.0" })(args);
+
+const resolveTailnetRoute = (baseDir: string) =>
+  discoverPairTarget(baseDir).pipe(
+    Effect.flatMap((target) => resolveTailscalePairingBase({ target, servePort: 443 })),
+    Effect.provide(FetchHttpClient.layer),
+  );
 
 const provideCliTestLayers = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.provide(effect, Layer.mergeAll(layerCliRuntime, TestConsole.layer));
@@ -178,8 +186,8 @@ describe("t3 pair", () => {
               port: Number(new URL(origin).port),
             }),
           });
-          const output = yield* captureStdout(
-            runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
+          const { baseUrl } = yield* provideCliTestLayers(
+            resolveTailnetRoute(baseDir).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(HostProcess.Platform, "linux"),
               Effect.provideService(FetchHttpClient.Fetch, async (input, init) => {
@@ -196,7 +204,7 @@ describe("t3 pair", () => {
           );
 
           expect(serving).toBe(true);
-          assert.include(output, "Pairing URL: https://pair-test.tail.ts.net/pair#token=");
+          assert.equal(baseUrl, "https://pair-test.tail.ts.net/");
         }),
       "::1",
     ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
@@ -260,7 +268,7 @@ describe("t3 pair", () => {
               }),
             });
 
-            const exit = yield* runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
+            const exit = yield* resolveTailnetRoute(baseDir).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(HostProcess.Platform, "linux"),
               Effect.provideService(FetchHttpClient.Fetch, async (input, init) => {
@@ -548,7 +556,7 @@ describe("t3 pair", () => {
         });
 
         const error = yield* provideCliTestLayers(
-          runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
+          resolveTailnetRoute(baseDir).pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
             Effect.flip,
           ),
@@ -608,7 +616,7 @@ describe("t3 pair", () => {
       });
 
       const error = yield* provideCliTestLayers(
-        runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
+        resolveTailnetRoute(baseDir).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(HostProcess.Platform, "darwin"),
           Effect.provideService(FetchHttpClient.Fetch, async (input) => {
@@ -674,7 +682,7 @@ describe("t3 pair", () => {
       });
 
       const error = yield* provideCliTestLayers(
-        runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
+        resolveTailnetRoute(baseDir).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(FetchHttpClient.Fetch, async (input) => {
@@ -907,7 +915,13 @@ describe("auth scope options", () => {
 });
 
 describe("auth pairing create --base-url", () => {
-  it.effect.each(["192.168.1.5:3773", "localhost:3773", "ftp://localhost:3773"])(
+  it.effect.each([
+    "192.168.1.5:3773",
+    "localhost:3773",
+    "ftp://localhost:3773",
+    "http://192.168.1.5:3773",
+    "https://example.com",
+  ])(
     "rejects %s before issuing a token",
     (baseUrl) =>
       Effect.gen(function* () {
@@ -939,7 +953,7 @@ describe("auth pairing create --base-url", () => {
       }),
   );
 
-  it.effect.each(["http://192.168.1.5:3773", "https://example.com", "http:localhost:3773"])(
+  it.effect.each(["http://127.0.0.1:3773", "https://[::1]:3773", "http:localhost:3773"])(
     "prints a pair URL for %s",
     (baseUrl) =>
       Effect.gen(function* () {

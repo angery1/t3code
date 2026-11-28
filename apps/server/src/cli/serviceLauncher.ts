@@ -1,3 +1,4 @@
+import * as NodeSea from "node:sea";
 import { type LauncherOptions, main as runServiceLauncher } from "../serviceLauncher.ts";
 
 /** The flags a Windows task passes, parsed here so the launcher starts without the full CLI. */
@@ -19,6 +20,9 @@ export function parseServiceLauncherArgs(args: ReadonlyArray<string>): LauncherO
 
 export async function runServiceLauncherCli(options?: LauncherOptions): Promise<void> {
   try {
+    if (!NodeSea.isSea()) {
+      throw new Error("Use a standalone CLI built from this fork to run its background service.");
+    }
     await runServiceLauncher(options);
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);

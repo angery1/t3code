@@ -211,7 +211,6 @@ const withPackagedWslHarness = <A, E, R>(
               isAvailable: true,
               distros: [{ name: "Ubuntu", isDefault: true, version: 2 }],
               windowsToWslPath: () => Option.some(mountedAppRoot),
-              getDistroIp: () => Option.some("172.27.0.99"),
               ...input.wsl(context),
             }),
           ),
@@ -366,10 +365,6 @@ describe("DesktopBackendConfiguration", () => {
                     t3Home: null,
                   };
                 },
-                getDistroIp: (distro) => {
-                  observedDistros.push(distro);
-                  return Option.some("172.27.0.99");
-                },
               }),
             ),
             Layer.provideMerge(
@@ -385,7 +380,7 @@ describe("DesktopBackendConfiguration", () => {
 
       assert.equal(config.runningDistro, "Ubuntu");
       assert.deepEqual(config.args.slice(0, 5), ["-d", "Ubuntu", "--cd", "~", "--exec"]);
-      assert.deepEqual(observedDistros, ["Ubuntu", "Ubuntu", "Ubuntu"]);
+      assert.deepEqual(observedDistros, ["Ubuntu", "Ubuntu"]);
       assert.isTrue(Option.isNone(config.preflightFailure));
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
@@ -650,7 +645,6 @@ describe("DesktopBackendConfiguration", () => {
                   distros: [{ name: "Ubuntu", isDefault: true, version: 2 }],
                   windowsToWslPath: () => Option.some(linuxAppRoot),
                   ensureNodePty: () => ({ ok: true, nodePath, resolvedPath, t3Home: null }),
-                  getDistroIp: () => Option.some("172.27.0.99"),
                 }),
               ),
               Layer.provideMerge(
@@ -765,7 +759,6 @@ describe("DesktopBackendConfiguration", () => {
               DesktopWslEnvironment.layerTest({
                 isAvailable: true,
                 windowsToWslPath: () => Option.some("/mnt/c/repo/apps/server/src/index.ts"),
-                getDistroIp: () => Option.some("172.27.0.99"),
               }),
             ),
             Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
@@ -806,7 +799,6 @@ describe("DesktopBackendConfiguration", () => {
               DesktopWslEnvironment.layerTest({
                 isAvailable: true,
                 windowsToWslPath: () => Option.some("/mnt/c/repo/apps/server/src/index.ts"),
-                getDistroIp: () => Option.some("172.27.0.99"),
               }),
             ),
             Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
@@ -834,11 +826,11 @@ describe("DesktopBackendConfiguration", () => {
 
         assert.equal(config.executablePath, "wsl.exe");
         assert.equal(config.bootstrap.port, 5050);
-        assert.equal(config.bootstrap.host, "0.0.0.0");
+      assert.equal(config.bootstrap.host, "127.0.0.1");
         assert.equal(config.bootstrap.tailscaleServeEnabled, false);
         assert.notProperty(config.bootstrap, "desktopTelemetryFd");
         assert.notProperty(config.bootstrap, "resourceMonitorPath");
-        assert.equal(config.httpBaseUrl.href, "http://172.27.0.99:5050/");
+      assert.equal(config.httpBaseUrl.href, "http://127.0.0.1:5050/");
         assert.equal(config.env.OPENAI_API_KEY, "openai-key");
         assert.equal(config.env.ANTHROPIC_API_KEY, "anthropic-key");
         assert.equal(config.env.T3CODE_OTLP_PROTOCOL, "http/protobuf");
@@ -856,7 +848,6 @@ describe("DesktopBackendConfiguration", () => {
               DesktopWslEnvironment.layerTest({
                 isAvailable: true,
                 windowsToWslPath: () => Option.some("/mnt/c/repo/apps/server/src/index.ts"),
-                getDistroIp: () => Option.some("172.27.0.99"),
               }),
             ),
             Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),

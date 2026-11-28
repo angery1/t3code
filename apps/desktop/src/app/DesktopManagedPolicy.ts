@@ -6,6 +6,7 @@
  */
 import type { ManagedPolicyDocument } from "@t3tools/contracts";
 import {
+  applyLocalOnlyPolicy,
   layerWindowsRegistry,
   ManagedPolicyFileError,
   readManagedPolicy,
@@ -37,6 +38,7 @@ export const layer = Layer.effect(
     const { platform } = yield* DesktopEnvironment.DesktopEnvironment;
     const read = yield* Effect.cached(
       readManagedPolicy(platform).pipe(
+        Effect.flatMap(applyLocalOnlyPolicy),
         Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem),
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,

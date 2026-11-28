@@ -24,7 +24,6 @@ import {
   disconnectCloud,
   headlessFlag,
   linkEnvironmentForConnect,
-  requireConnectAllowed,
   runCloudCommand,
   waitForReachability,
 } from "./connect.ts";
@@ -37,13 +36,13 @@ type Routes = Readonly<Record<Route, boolean>>;
 /** How other devices reach this machine now. */
 interface Setup {
   readonly service: BootService.BootServiceStatus;
+  readonly allowed: Routes;
+  readonly configured: Routes;
   /** Null in builds without T3 Connect. Off when T3 Connect revoked the link. */
   readonly connect: boolean | null;
   /** T3 Connect revoked the link; `t3 connect` links again. */
   readonly connectRevoked: boolean;
   readonly lan: boolean;
-  /** An installed service with no T3CODE_LAN or T3CODE_HOST keeps the old default: on. */
-  readonly lanFromOldDefault: boolean;
   readonly host: string | undefined;
 }
 
@@ -62,6 +61,11 @@ export const connectEnabled = (link: {
 
 const readSetup = Effect.fn("cli.up.read_setup")(function* () {
   const { baseDir } = yield* ServerConfig.ServerConfig;
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  const allowed = {
+    connect: ManagedLimits.allowsConnect(policy),
+    lan: ManagedLimits.allowsRemoteClients(policy),
+  };
   const service = yield* (yield* BootService.BootService).status;
   const { entries } = yield* CliService.readServiceEnv(baseDir);
   // Parsed as the server parses it.
@@ -79,14 +83,14 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
         revoked: connectRevoked,
       })
     : null;
-  // Another home's service doesn't read this home's service.env.
-  const servesThisHome = service.installed && service.otherBaseDir === undefined;
+  const configured = { connect: connect === true, lan: Option.getOrElse(lan, () => false) };
   return {
     service,
-    connect,
+    allowed,
+    configured,
+    connect: connect === null ? null : allowed.connect && connect,
     connectRevoked,
-    lan: Option.getOrElse(lan, () => servesThisHome),
-    lanFromOldDefault: Option.isNone(lan) && servesThisHome && entries.T3CODE_HOST === undefined,
+    lan: allowed.lan && configured.lan,
     host: entries.T3CODE_HOST,
   } satisfies Setup;
 });
@@ -97,13 +101,16 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
  * means it asks nothing and keeps the routes not named as they are.
  */
 export const planRoutes = (
-  setup: { readonly installed: boolean; readonly connect: boolean | null; readonly lan: boolean },
+  setup: Pick<Setup, "allowed" | "connect" | "lan"> & { readonly installed: boolean },
   flags: { readonly connect: Option.Option<boolean>; readonly lan: Option.Option<boolean> },
 ) => {
   const ask = Option.isNone(flags.connect) && Option.isNone(flags.lan);
   const start = {
-    connect: setup.connect === true || (ask && !setup.installed && setup.connect !== null),
-    lan: setup.lan,
+    connect:
+      setup.allowed.connect &&
+      setup.connect !== null &&
+      (setup.connect || (ask && !setup.installed)),
+    lan: setup.allowed.lan && setup.lan,
   };
   return {
     routes: {
@@ -111,7 +118,9 @@ export const planRoutes = (
       lan: Option.getOrElse(flags.lan, () => start.lan),
     } satisfies Routes,
     ask: ask
-      ? (["connect", "lan"] as const).filter((r) => r !== "connect" || setup.connect !== null)
+      ? (["connect", "lan"] as const).filter(
+          (r) => setup.allowed[r] && (r !== "connect" || setup.connect !== null),
+        )
       : [],
   };
 };
@@ -131,13 +140,12 @@ const resolveHints = Effect.fn("cli.up.resolve_hints")(function* (baseDir: Optio
     onNone: () => [],
     onSome: (dir) => ["--base-dir", dir],
   });
-  const command = (subcommand: string, args: ReadonlyArray<string> = []) =>
-    Effect.map(resolveHostCliCommand(subcommand, [...baseDirArgs, ...args]), (r) => r.command);
+  const command = (subcommand: string) =>
+    Effect.map(resolveHostCliCommand(subcommand, baseDirArgs), (r) => r.command);
   return {
     run: yield* command(""),
     pair: yield* command("pair"),
     up: yield* command("up"),
-    upNoLan: yield* command("up", ["--no-lan"]),
     connect: yield* command("connect"),
   };
 });
@@ -167,35 +175,31 @@ const formatSetup = (setup: Setup, hints: Hints) => {
       : [
           [
             "T3 Connect",
-            setup.connect
-              ? "on · your T3 account"
-              : setup.connectRevoked
-                ? `off · link revoked. Run \`${hints.connect}\`.`
-                : "off",
+            !setup.allowed.connect
+              ? "off by policy"
+              : setup.connect
+                ? "on · your T3 account"
+                : setup.connectRevoked
+                  ? `off · link revoked. Run \`${hints.connect}\`.`
+                  : "off",
           ] as const,
         ]),
     [
       "Local network",
-      setup.host !== undefined
-        ? `overridden · T3CODE_HOST=${setup.host}`
-        : setup.lanFromOldDefault
-          ? "on · kept from an older install"
+      !setup.allowed.lan
+        ? "off by policy"
+        : setup.host !== undefined
+          ? `overridden · T3CODE_HOST=${setup.host}`
           : setup.lan
             ? "on · pairing code only"
             : "off",
     ],
   ];
-  const notes = [
-    ...(setup.host === undefined && setup.lan
-      ? ["Anyone on your LAN or tailnet can reach the port. A pairing code is the only lock."]
-      : []),
-    ...(setup.lanFromOldDefault
-      ? [`Older installs keep LAN access on. Turn it off: \`${hints.upNoLan}\`.`]
-      : []),
-  ];
   return [
     ...rows.map(([label, value]) => `  ${label.padEnd(15)}${value}`),
-    ...(notes.length === 0 ? [] : ["", ...notes]),
+    ...(setup.host === undefined && setup.lan
+      ? ["", "Anyone on your LAN or tailnet can reach the port. A pairing code is the only lock."]
+      : []),
   ].join("\n");
 };
 
@@ -245,7 +249,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     });
   }
 
-  const current = { connect: before.connect === true, lan: before.lan };
+  const current = before.configured;
   // A publish-only link is not "on", but a rollback must put it back.
   const priorPublishOnly =
     hasCloudPublicConfig &&
@@ -276,20 +280,23 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     return yield* new CliError.UserError({
       cause: "routes",
       userMessage: `No terminal. Choose access with ${
-        before.connect === null ? "--lan" : "--connect or --lan"
+        plan.ask.map((route) => `--${route}`).join(" or ")
       }, or use --yes for the default. See \`t3 up --help\`.`,
     });
   }
-  if (routes.connect && !current.connect) yield* requireConnectAllowed;
-  if (routes.lan && !current.lan) {
-    const policy = yield* ManagedPolicy.ManagedPolicy;
-    if (!ManagedLimits.allowsRemoteClients(policy)) {
-      return yield* ManagedLimits.refuseRemoteClients(policy);
-    }
+  if (routes.connect && !before.allowed.connect) {
+    return yield* ManagedLimits.refuseConnect(yield* ManagedPolicy.ManagedPolicy);
   }
-  // Nothing to run in the background, but a route left on still gets turned off.
-  if (!before.service.installed && !routes.connect && !routes.lan) {
-    if (current.connect || before.connectRevoked) {
+  if (routes.lan && !before.allowed.lan) {
+    return yield* ManagedLimits.refuseRemoteClients(yield* ManagedPolicy.ManagedPolicy);
+  }
+  const unlink =
+    !routes.connect &&
+    (current.connect || before.connectRevoked || (priorPublishOnly && !before.allowed.connect));
+  const localServiceOnly =
+    !before.allowed.lan && Option.isNone(flags.lan) && Option.isNone(flags.connect);
+  if (!before.service.installed && !routes.connect && !routes.lan && !localServiceOnly) {
+    if (unlink) {
       yield* disconnectCloud({ clearAuthorization: false });
     }
     if (current.lan) yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
@@ -334,9 +341,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   }
   // A running server unlinks live; when that fails, only a restart stops its tunnel.
   const unlinkFailed =
-    !routes.connect && (current.connect || before.connectRevoked)
-      ? (yield* disconnectCloud({ clearAuthorization: false })).status === "failed"
-      : false;
+    unlink && (yield* disconnectCloud({ clearAuthorization: false })).status === "failed";
   const previousLan = (yield* CliService.readServiceEnv(baseDir)).entries.T3CODE_LAN;
   // Also with no service manager: the file records the choice that `t3 status` shows.
   yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: String(routes.lan) });
@@ -471,7 +476,7 @@ export const upCommand = Command.make("up", {
   ),
   yes: Flag.Boolean("yes").pipe(
     Flag.withDescription(
-      "Ask nothing. Keep the access settings; a new machine gets T3 Connect. A restart stops running agent turns.",
+      "Accept the permitted defaults without asking. A restart stops running agent turns.",
     ),
     Flag.withDefault(false),
   ),
@@ -521,7 +526,7 @@ const setupJson = (setup: Setup) =>
         setup.connect === null ? null : { enabled: setup.connect, revoked: setup.connectRevoked },
       lan: {
         enabled: setup.lan,
-        inheritedDefault: setup.lanFromOldDefault,
+        inheritedDefault: false,
         hostOverride: setup.host ?? null,
       },
     },
@@ -549,7 +554,7 @@ export const statusCommand = Command.make("status", {
       // Only what readSetup reads: no database, unlike the T3 Connect commands.
       const setup = yield* readSetup().pipe(
         Effect.provide(
-          Layer.merge(CliService.layer(config), ServerSecretStore.layer).pipe(
+          Layer.mergeAll(CliService.layer(config), ServerSecretStore.layer, ManagedPolicy.layer).pipe(
             Layer.provideMerge(ServerConfig.layer(config)),
           ),
         ),

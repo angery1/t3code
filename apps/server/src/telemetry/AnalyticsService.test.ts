@@ -7,6 +7,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -320,10 +321,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           limits: { telemetry: true },
         });
         assert.equal(allowed.length, 1);
-        const denied = yield* sendFor(1, respondWithStatus(204), recordTwentyEvents, {
-          ...policy,
-          limits: { telemetry: false },
-        });
+        const denied = yield* sendFor(
+          1,
+          respondWithStatus(204),
+          Effect.gen(function* () {
+            const analytics = yield* AnalyticsService.AnalyticsService;
+            assert.isFalse(yield* analytics.record("test.feedback", {}, { anonymous: true }));
+            const { anonymousIdPath } = yield* ServerConfig.ServerConfig;
+            const files = yield* FileSystem.FileSystem;
+            assert.isFalse(yield* files.exists(anonymousIdPath).pipe(Effect.orDie));
+          }),
+          { ...policy, limits: { telemetry: false } },
+        );
         assert.deepEqual(denied, []);
       }),
   );

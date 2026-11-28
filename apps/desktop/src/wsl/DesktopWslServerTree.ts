@@ -101,7 +101,8 @@ export const make = Effect.gen(function* () {
 
   const serverRoot = environment.serverRoot;
   const needsExtraction = environment.isPackaged && environment.platform === "win32";
-  const treeRoot = join(environment.stateDir, "wsl-server-tree");
+  // Upstream extracts to a version-only cache and can have the same package version as this fork.
+  const treeRoot = join(environment.stateDir, "wsl-server-tree-local-only");
   const version = environment.appVersion;
   const versionDir = join(treeRoot, version);
 

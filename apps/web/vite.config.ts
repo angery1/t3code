@@ -13,6 +13,7 @@ import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
 
+import { devLoopbackAddress } from "../../scripts/lib/dev-bind";
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
@@ -28,7 +29,7 @@ const isSingleOriginDev = process.env.T3CODE_SINGLE_ORIGIN_DEV === "1";
 
 const port = Number(process.env.PORT ?? 5733);
 const explicitHost = process.env.HOST?.trim();
-const host = explicitHost || "localhost";
+const hmrHost = explicitHost && devLoopbackAddress(explicitHost);
 const configuredWsUrl = isSingleOriginDev ? undefined : process.env.VITE_WS_URL?.trim();
 const configuredHttpUrl = isSingleOriginDev ? undefined : process.env.VITE_HTTP_URL?.trim();
 const configuredRelayUrl = repoEnv.VITE_T3CODE_RELAY_URL?.trim() || "";
@@ -60,7 +61,7 @@ const configuredHostedAppUrl = (() => {
 })();
 const sourcemapEnv = process.env.T3CODE_WEB_SOURCEMAP?.trim().toLowerCase();
 
-// `vp run dev --share --built` rebuilds on every change. The license manifest
+// Development watch builds rebuild on every change. The license manifest
 // is about 2 s of each build, and nothing in that mode reads it.
 const builtDev = process.env.T3CODE_BUILT_DEV === "1";
 
@@ -273,12 +274,11 @@ function bootstrapTitlePlugin(): Plugin {
   };
 }
 
-// Allow Tailnet hosts for sharing; Tailscale-controlled DNS prevents attacker rebinding.
-const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
-  .split(",")
-  .map((entry) => entry.trim())
-  .filter((entry) => entry.length > 0);
-const allowedHosts = [".ts.net", ...configuredAllowedHosts];
+function requireDevLoopback(host: string | boolean | undefined): string {
+  const address = devLoopbackAddress(host);
+  if (address === undefined) throw new Error("T3 Code development servers require a loopback host.");
+  return address;
+}
 
 export default defineConfig(({ command }) => {
   // `vp dev` and `--built` dev pair this client with a server run from source, which reports the
@@ -300,6 +300,18 @@ export default defineConfig(({ command }) => {
     },
     assetsInclude: ["**/*.wasm"],
     plugins: [
+      {
+        name: "t3code:local-dev-listener",
+        apply: "serve",
+        enforce: "post",
+        // CLI --host is merged after the file's server and preview settings.
+        config(config) {
+          return {
+            server: { host: requireDevLoopback(config.server?.host) },
+            preview: { host: requireDevLoopback(config.preview?.host ?? config.server?.host) },
+          };
+        },
+      },
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
@@ -365,11 +377,10 @@ export default defineConfig(({ command }) => {
       bundledDev,
     },
     server: {
-      host,
+      host: explicitHost || "127.0.0.1",
       port,
       strictPort: true,
-      allowedHosts,
-      // Warm the module graph before first request to avoid serial import transforms over tailnet.
+      // Warm the module graph before the first request.
       // Bundled dev ignores this; warmBundledDevPlugin handles it there.
       warmup: {
         clientFiles: ["./src/main.tsx"],
@@ -392,12 +403,12 @@ export default defineConfig(({ command }) => {
             ),
           }
         : {}),
-      // Electron needs an explicit HMR host; elsewhere derive it from page origin for Tailscale/LAN.
-      ...(explicitHost
+      // Electron needs an explicit HMR host.
+      ...(hmrHost
         ? {
             hmr: {
               protocol: "ws",
-              host: explicitHost,
+              host: hmrHost,
               clientPort: port,
             },
           }

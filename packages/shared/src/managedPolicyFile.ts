@@ -32,6 +32,36 @@ export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFile
   }
 }
 
+export const applyLocalOnlyPolicy = Effect.fn("applyLocalOnlyPolicy")(function* (
+  found: { readonly source: string; readonly document: ManagedPolicyDocument } | undefined,
+) {
+  const source = found?.source ?? "built-in local-only policy";
+  const document = found?.document;
+  const allowed = document?.limits?.clients ?? (["desktop", "local-browser"] as const);
+  const [first, ...rest] = allowed.filter((client) => client !== "remote");
+  if (first === undefined) {
+    return yield* new ManagedPolicyFileError({
+      path: source,
+      reason: "this local-only build requires a desktop or local-browser client",
+    });
+  }
+  return {
+    source,
+    document: {
+      schemaVersion: 1,
+      organization: "Local-only build",
+      ...document,
+      limits: {
+        ...document?.limits,
+        clients: [first, ...rest],
+        connect: false,
+        telemetry: false,
+        updates: { ...document?.limits?.updates, mode: "off" },
+      },
+    } satisfies ManagedPolicyDocument,
+  };
+});
+
 /** The system path an administrator deploys the policy to on `platform`. */
 export function managedPolicyPath(platform: NodeJS.Platform): string {
   switch (platform) {

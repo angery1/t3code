@@ -25,11 +25,20 @@ describe("resolveCloudPublicConfig", () => {
       relay: {
         url: null,
       },
-      observability: {
-        tracesUrl: null,
-        tracesDataset: null,
-        tracesToken: null,
-      },
     });
+  });
+
+  it("ignores legacy connection trace credentials while preserving the relay URL", () => {
+    const installedConfig = {
+      relay: { url: "https://relay.example.test" },
+      observability: {
+        tracesUrl: "https://telemetry.example.test/v1/traces",
+        tracesDataset: "mobile-traces",
+        tracesToken: "old-token",
+      },
+    };
+    const config = resolveCloudPublicConfig(installedConfig);
+    expect(config.relay.url).toBe("https://relay.example.test");
+    expect(config).not.toHaveProperty("observability");
   });
 });

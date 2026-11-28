@@ -100,6 +100,13 @@ function endpointStatus(
 export function TelemetryExportSettings() {
   const gt = useGT();
   const { environment, scope } = useSettingsScope();
+  if (environment?.serverConfig?.environment.capabilities.otlpEndpointCheck === false) {
+    return (
+      <SettingsSection title={gt("OpenTelemetry export")} id="telemetry-export">
+        <p className="text-sm text-muted-foreground">{gt("Running: Disabled")}</p>
+      </SettingsSection>
+    );
+  }
   if (scope.kind !== "environment" || !environment) {
     return (
       <SettingsSection title={gt("OpenTelemetry export")} id="telemetry-export">

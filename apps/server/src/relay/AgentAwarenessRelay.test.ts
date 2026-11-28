@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   EnvironmentId,
   EventId,
+  type ManagedPolicyDocument,
   MessageId,
   NodeId,
   type OrchestrationV2DomainEvent,
@@ -41,6 +42,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as AgentAwarenessRelay from "./AgentAwarenessRelay.ts";
 
@@ -169,6 +171,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly respond?: (attempt: number) => Response;
     readonly failSecretRead?: (name: string) => boolean;
     readonly linked?: boolean;
+    readonly policy?: ManagedPolicyDocument;
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
@@ -313,6 +316,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     deletedAt: null,
   };
   const relay = yield* AgentAwarenessRelay.make.pipe(
+    Effect.provide(ManagedPolicy.layerTest(options.policy)),
     Effect.provide(EnvironmentKeys.layer),
     Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
     Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
@@ -340,6 +344,22 @@ const makeTestRelay = Effect.fnUntraced(function* (
 });
 
 describe("AgentAwarenessRelay", () => {
+  it.effect("keeps activity on the host when policy disables an existing Connect link", () =>
+    Effect.gen(function* () {
+      const { relay, publications, shellReads, catchUp } = yield* makeTestRelay({
+        policy: { schemaVersion: 1, organization: "Example", limits: { connect: false } },
+        catchUpThreads: [shell()],
+      });
+      yield* relay.start();
+      yield* relay.requestCatchUp();
+      yield* relay.publishThread(THREAD_ID);
+      yield* relay.drain;
+      assert.deepStrictEqual(publications, []);
+      assert.deepStrictEqual(shellReads, []);
+      assert.equal(catchUp.activitySnapshotReads, 0);
+    }),
+  );
+
   it.effect("publishes the parent as needing approval while its subagent waits", () =>
     Effect.gen(function* () {
       const shells = yield* Ref.make(

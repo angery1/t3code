@@ -6,6 +6,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeSea from "node:sea";
 import * as NodeUtil from "node:util";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
@@ -89,6 +90,17 @@ const runtimeSpawnArguments = (paths: ReturnType<typeof runtimePaths>) => ({
   command: paths.entryPath,
   args: ["serve"],
 });
+
+async function requireRunningRuntime(entryPath: string): Promise<void> {
+  if (!NodeSea.isSea()) return;
+  const [running, selected] = await Promise.all([
+    NodeFSP.realpath(process.execPath),
+    NodeFSP.realpath(entryPath),
+  ]);
+  if (NodePath.relative(running, selected) !== "") {
+    throw new Error("The local-only service can run only the standalone CLI that launched it.");
+  }
+}
 
 function isRegularFile(fd: number): boolean {
   try {
@@ -1294,6 +1306,7 @@ export class Launcher {
       childVersion: version,
       ...(update === undefined ? {} : { update }),
     };
+    await requireRunningRuntime(paths.entryPath);
     const spawnArguments = runtimeSpawnArguments(paths);
     const appendStdout = this.#output === undefined && isRegularFile(1);
     const appendStderr = this.#output === undefined && isRegularFile(2);
@@ -1357,6 +1370,10 @@ export class Launcher {
   ): Promise<void> {
     const reject = (reason: string) =>
       sendMessage(child.process, { type: "update-rejected", reason });
+    if (NodeSea.isSea()) {
+      await reject("Automatic runtime updates are disabled in this local-only build.");
+      return;
+    }
     if (child.role !== "active") {
       await reject("Only the active server can request an update.");
       return;
@@ -1687,6 +1704,10 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
         throw new Error(`Selected t3@${state.activeVersion} runtime is missing or incomplete.`);
       }
     }
+    if (NodeSea.isSea() && state.update?.status === "pending") {
+      throw new Error("A pending runtime from another build cannot run in the local-only service.");
+    }
+    await requireRunningRuntime(runtimePaths(baseDir, state.activeVersion).entryPath);
     const logPath = await serviceLogPath(options, serviceUnit);
     if (logPath !== undefined) {
       await boundServiceLog(logPath);
